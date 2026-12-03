@@ -823,7 +823,7 @@ Compositor* Compositor::FrameSourceUnder(HWND dialog, const RECT& area) {
     return nullptr;
 }
 
-HRESULT Compositor::Present(const RECT* dirty) {
+HRESULT Compositor::Present(const RECT* dirty, UINT flags) {
 #if defined(PULSE_PICKER_INPROCESS_PROOF)
     // Controlled proof only: the caller arms this after its second FileOk callback.
     const DWORD previous_error = GetLastError();
@@ -860,11 +860,11 @@ HRESULT Compositor::Present(const RECT* dirty) {
             params.DirtyRectsCount = 1;
             params.pDirtyRects = &rect;
             PULSE_PICKER_TRACE_POINT("swapchain-present-partial-before");
-            hr = swapChain_->Present1(sync_interval_, 0, &params);
+            hr = swapChain_->Present1(sync_interval_, flags, &params);
             PULSE_PICKER_TRACE_POINT("swapchain-present-partial-after");
         } else {
             PULSE_PICKER_TRACE_POINT("swapchain-present-before");
-            hr = swapChain_->Present(sync_interval_, 0);
+            hr = swapChain_->Present(sync_interval_, flags);
             PULSE_PICKER_TRACE_POINT("swapchain-present-after");
         }
     }

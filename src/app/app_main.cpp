@@ -377,6 +377,18 @@ constexpr UINT kCloakPollMs = 500;
 // unplugged): try again instead of waiting for something else to repaint.
 constexpr UINT_PTR kTimerGraphicsRetry = 0x4752;  // 'GR'
 constexpr UINT kGraphicsRetryMs = 500;
+constexpr UINT_PTR kTimerPresentRetry = 0x5052;  // 'PR'
+constexpr UINT kPresentRetryMs = 32;
+
+static bool UseNonblockingPresent() {
+    static const bool enabled = [] {
+        wchar_t value[2]{};
+        const DWORD length = GetEnvironmentVariableW(L"PULSE_EXPERIMENT_NONBLOCKING_PRESENT", value,
+            ARRAYSIZE(value));
+        return length != 1 || value[0] != L'0';
+    }();
+    return enabled;
+}
 constexpr UINT_PTR kTimerTaskPillDeadline = 0x54504C44; // 'TPLD'
 // Frames the pump paints (WM_FRAME_PUMP) are not user activity: counting
 // them kept kTimerUi at the display rate for as long as anything moved.
@@ -733,9 +745,20 @@ void Render(AppState& s) {
         hidden_frame[0] == L'1';
     // An occluded flip chain advances to an unpainted buffer after Present.
     HRESULT presented_hr = S_FALSE;
-    if (!hidden_capture) presented_hr = s.compositor.Present(partial ? &damage_px : nullptr);
+    const UINT present_flags = !s.shot.active && UseNonblockingPresent() ? DXGI_PRESENT_DO_NOT_WAIT : 0;
+    if (!hidden_capture) presented_hr = s.compositor.Present(partial ? &damage_px : nullptr, present_flags);
     else s.compositor.ForceFullFrame();
-    if (!app::ExplorerNavigationLease::FrameSucceeded(end_hr, presented_hr, hidden_capture))
+    const bool present_busy = presented_hr == DXGI_ERROR_WAS_STILL_DRAWING;
+    if (present_flags && s.hwnd) {
+        if (present_busy) {
+            // A frame skipped after partial drawing cannot seed the next partial frame.
+            s.compositor.ForceFullFrame();
+            SetTimer(s.hwnd, kTimerPresentRetry, kPresentRetryMs, nullptr);
+        } else {
+            KillTimer(s.hwnd, kTimerPresentRetry);
+        }
+    }
+    if (!present_busy && !app::ExplorerNavigationLease::FrameSucceeded(end_hr, presented_hr, hidden_capture))
         trace_explorer_frame_failure(end_hr, presented_hr, hidden_capture);
     CompleteExplorerFrame(s, explorer_frame, app::ExplorerNavigationLease::FrameSucceeded(end_hr, presented_hr, hidden_capture));
     if (app::ExplorerNavigationLease::FrameSucceeded(end_hr, presented_hr, hidden_capture))
@@ -744,13 +767,13 @@ void Render(AppState& s) {
         HotEntryProbePresented(s);
     pulse::app::startup_trace::Mark("frame_present");
 #if defined(PULSE_WITH_SELFTEST) || defined(PULSE_WITH_TEST_HOOKS)
-    if (!hidden_capture) app::startup_perf_probe::Presented(s.hwnd);
+    if (!hidden_capture && !present_busy) app::startup_perf_probe::Presented(s.hwnd);
 #endif
     const auto present_end = std::chrono::steady_clock::now();
     // Test instances report each window's first presented frame to the
     // debugger output on the QPC clock, so a harness can time Ctrl+N to the
     // new window's first frame (multi-window M4f).
-    if (s.isolatedTest && !s.first_present_reported && !hidden_capture) {
+    if (s.isolatedTest && !s.first_present_reported && !hidden_capture && !present_busy) {
         s.first_present_reported = true;
         LARGE_INTEGER qpc{};
         QueryPerformanceCounter(&qpc);
@@ -2912,6 +2935,11 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, 
         if (s && wParam == kTimerDeviceHelpTest) {
             KillTimer(hwnd, kTimerDeviceHelpTest);
             ShowDeviceHelp(*s);
+            return 0;
+        }
+        if (s && wParam == kTimerPresentRetry) {
+            KillTimer(hwnd, kTimerPresentRetry);
+            if (WindowNeedsFrames(*s)) InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
         if (s && wParam == kTimerGraphicsRetry) {

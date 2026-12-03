@@ -88,7 +88,7 @@ public:
     // a whole frame. Ignored unless CanPresentPartial().
     // Reports swap-chain/DirectComposition submission status; S_OK alone means
     // both succeeded. Existing callers may deliberately ignore the status.
-    HRESULT Present(const RECT* dirty = nullptr);
+    HRESULT Present(const RECT* dirty = nullptr, UINT flags = 0);
     // Partial redraw (plans/Pulse_局部重绘方案.md): the swap chain keeps its
     // buffers (FLIP_SEQUENTIAL) and the last frame reached the screen whole,
     // so the next one may redraw part of it. PULSE_PARTIAL_REDRAW=0 turns it off.
