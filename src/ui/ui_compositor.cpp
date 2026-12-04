@@ -104,6 +104,88 @@ void AssignRef(ComPtr<T>& target, T* value) {
 } // namespace
 
 Compositor::Compositor() = default;
+// One frame in flight. All output-device calls, including ResizeBuffers,
+// run here. The UI never joins this thread; shutdown only sets a stop flag.
+struct Compositor::AsyncPresenter {
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool stop = false;
+    bool pending = false;
+    bool done = false;
+    HRESULT result = S_OK;
+    UINT width = 0, height = 0, interval = 0, flags = 0;
+    HANDLE source = nullptr;
+    HWND window = nullptr;
+    ComPtr<ID3D11Texture2D> source_lifetime;
+    ComPtr<ID3D11Device> device;
+    ComPtr<IDXGISwapChain1> chain;
+    ComPtr<IDCompositionDevice> composition;
+    ComPtr<IDCompositionTarget> target;
+    ComPtr<IDCompositionVisual> visual;
+
+    void ReleaseTarget() {
+        if (target.get()) target->SetRoot(nullptr);
+        if (composition.get()) composition->Commit();
+        visual.reset();
+        target.reset();
+        composition.reset();
+    }
+
+    void Run() {
+        UINT last_width = 0, last_height = 0;
+        for (;;) {
+            std::unique_lock lock(mutex);
+            wake.wait(lock, [&] { return stop || pending; });
+            if (stop) {
+                lock.unlock();
+                ReleaseTarget();
+                return;
+            }
+            const UINT w = width, h = height, sync = interval, present_flags = flags;
+            const HANDLE handle = source;
+            auto keep_source = std::move(source_lifetime);
+            lock.unlock();
+
+            ComPtr<ID3D11Texture2D> frame;
+            ComPtr<IDXGIKeyedMutex> key;
+            HRESULT hr = device->OpenSharedResource(handle, IID_PPV_ARGS(&frame));
+            if (SUCCEEDED(hr)) hr = frame->QueryInterface(IID_PPV_ARGS(&key));
+            if (SUCCEEDED(hr) && (last_width != w || last_height != h)) {
+                hr = chain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, 0);
+                if (SUCCEEDED(hr)) {
+                    last_width = w;
+                    last_height = h;
+                }
+            }
+            ComPtr<ID3D11Texture2D> back;
+            if (SUCCEEDED(hr)) hr = chain->GetBuffer(0, IID_PPV_ARGS(&back));
+            if (SUCCEEDED(hr)) {
+                const HRESULT acquired = key->AcquireSync(1, 1000);
+                hr = acquired == S_OK ? S_OK : D2DERR_RECREATE_TARGET;
+                if (hr == S_OK) {
+                    ComPtr<ID3D11DeviceContext> context;
+                    device->GetImmediateContext(&context);
+                    context->CopyResource(back.get(), frame.get());
+                    context->Flush();
+                    hr = key->ReleaseSync(0);
+                }
+            }
+            if (hr == S_OK) hr = chain->Present(sync, present_flags);
+            back.reset();
+            if (FAILED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING) ReleaseTarget();
+            key.reset();
+            frame.reset();
+            keep_source.reset();
+
+            lock.lock();
+            result = hr;
+            pending = false;
+            done = true;
+            if (!stop) PostMessageW(window, kPresentCompleted, 0, 0);
+        }
+    }
+};
+
 Compositor::~Compositor() { Shutdown(); }
 
 bool Compositor::CheckGraphics(HRESULT hr, const wchar_t* stage) {
@@ -149,6 +231,7 @@ bool Compositor::Init(HWND hwnd) {
     width_ = std::max(1L, rc.right - rc.left);
     height_ = std::max(1L, rc.bottom - rc.top);
     if (!CreateSwapChain()) return false;
+    if (output_device_.get() && !StartPresenter()) return false;
     TraceGraphics("graphics_swapchain_ready");
     ResizeSwapChain();
     TraceGraphics("graphics_target_ready");
@@ -156,6 +239,20 @@ bool Compositor::Init(HWND hwnd) {
 }
 
 void Compositor::Shutdown() {
+    if (presenter_) {
+        {
+            std::lock_guard lock(presenter_->mutex);
+            presenter_->stop = true;
+            presenter_->wake.notify_one();
+        }
+        presenter_.reset();
+    }
+    present_completion_ = {};
+    redraw_after_present_ = false;
+    output_device_.reset();
+    frame_key_.reset();
+    shared_frame_handle_ = nullptr;
+    frame_key_owned_ = false;
     t_compositors.erase(std::remove(t_compositors.begin(), t_compositors.end(), this), t_compositors.end());
     if (!dc_.get() && !d3dDevice_.get()) return; // already shut down
     ReleaseSharedThreadDevices(d3dDevice_.get());
@@ -169,6 +266,10 @@ void Compositor::Shutdown() {
     compositionVisual_.reset();
     compositionTarget_.reset();
     compositionDevice_.reset();
+    if (frame_latency_event_) CloseHandle(frame_latency_event_);
+    frame_latency_event_ = nullptr;
+    frame_slot_acquired_ = false;
+    swap_chain_flags_ = 0;
     swapChain_.reset();
     dc_.reset();
     d2dDevice_.reset();
@@ -476,6 +577,14 @@ bool Compositor::CreateSwapChain() {
     ComPtr<IDXGIFactory2> factory;
     if (!CheckGraphics(adapter->GetParent(IID_PPV_ARGS(&factory)), L"IDXGIFactory2")) return false;
 
+    if (use_async_present_) {
+        const UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        if (FAILED(D3D11CreateDevice(adapter.get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                flags, nullptr, 0, D3D11_SDK_VERSION, &output_device_, nullptr, nullptr)))
+            TraceGraphics("graphics_async_output_device_unavailable");
+    }
+    ID3D11Device* output = output_device_.get() ? output_device_.get() : d3dDevice_.get();
+
     DXGI_SWAP_CHAIN_DESC1 desc{};
     desc.Width = static_cast<UINT>(std::max(1, width_));
     desc.Height = static_cast<UINT>(std::max(1, height_));
@@ -488,6 +597,25 @@ bool Compositor::CreateSwapChain() {
         ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     desc.Scaling = DXGI_SCALING_STRETCH;
     desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+    desc.Flags = use_latency_gate_ && !output_device_.get() ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0;
+    const auto create_chain = [&](auto&& create) {
+        HRESULT result = create();
+        if (SUCCEEDED(result) && desc.Flags) {
+            ComPtr<IDXGISwapChain2> chain2;
+            result = swapChain_->QueryInterface(&chain2);
+            if (SUCCEEDED(result)) result = chain2->SetMaximumFrameLatency(1);
+            if (SUCCEEDED(result)) {
+                frame_latency_event_ = chain2->GetFrameLatencyWaitableObject();
+                if (!frame_latency_event_) result = E_FAIL;
+            }
+        }
+        if (FAILED(result) && desc.Flags) {
+            swapChain_.reset();
+            desc.Flags = 0;
+            result = create();
+        }
+        return result;
+    };
 
     HRESULT hr = DCompositionCreateDevice(dxgiDevice_.get(), __uuidof(IDCompositionDevice),
         reinterpret_cast<void**>(&compositionDevice_));
@@ -502,12 +630,13 @@ bool Compositor::CreateSwapChain() {
         hr = S_OK;
     }
     if (SUCCEEDED(hr)) {
-        hr = factory->CreateSwapChainForComposition(
-            d3dDevice_.get(), &desc, nullptr, &swapChain_);
+        hr = create_chain([&] {
+            return factory->CreateSwapChainForComposition(output, &desc, nullptr, &swapChain_);
+        });
         if (FAILED(hr) && desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD) {
             swapChain_.reset();
             desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-            hr = factory->CreateSwapChainForComposition(d3dDevice_.get(), &desc, nullptr, &swapChain_);
+            hr = factory->CreateSwapChainForComposition(output, &desc, nullptr, &swapChain_);
         }
     }
     if (SUCCEEDED(hr)) hr = compositionDevice_->CreateTargetForHwnd(hwnd_, composition_above_children_ ? TRUE : FALSE, &compositionTarget_);
@@ -522,17 +651,30 @@ bool Compositor::CreateSwapChain() {
         compositionVisual_.reset();
         compositionTarget_.reset();
         compositionDevice_.reset();
+        if (frame_latency_event_) CloseHandle(frame_latency_event_);
+        frame_latency_event_ = nullptr;
         swapChain_.reset();
+        desc.Flags = use_latency_gate_ && !output_device_.get() ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0;
         desc.Scaling = DXGI_SCALING_STRETCH;
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
         desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-        hr = factory->CreateSwapChainForHwnd(d3dDevice_.get(), hwnd_, &desc,
-            nullptr, nullptr, &swapChain_);
+        hr = create_chain([&] {
+            return factory->CreateSwapChainForHwnd(output, hwnd_, &desc, nullptr, nullptr, &swapChain_);
+        });
         if (!CheckGraphics(hr, L"CreateSwapChainForHwnd")) return false;
     }
 
-    dxgiDevice_->SetMaximumFrameLatency(1);
-    partial_swap_ = PartialRedrawEnabled() && desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    swap_chain_flags_ = desc.Flags;
+    if (output_device_.get()) {
+        ComPtr<IDXGIDevice1> output_dxgi;
+        if (SUCCEEDED(output_device_->QueryInterface(IID_PPV_ARGS(&output_dxgi))))
+            output_dxgi->SetMaximumFrameLatency(1);
+    } else if (!frame_latency_event_) {
+        dxgiDevice_->SetMaximumFrameLatency(1);
+    }
+    if (use_latency_gate_)
+        TraceGraphics(frame_latency_event_ ? "graphics_latency_gate_ready" : "graphics_latency_gate_unavailable");
+    partial_swap_ = !output_device_.get() && PartialRedrawEnabled() && desc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     full_next_ = true;
     return true;
 }
@@ -546,17 +688,106 @@ bool Compositor::PartialRedrawEnabled() {
     return enabled;
 }
 
+bool Compositor::StartPresenter() {
+    try {
+        auto presenter = std::make_shared<AsyncPresenter>();
+        presenter->window = hwnd_;
+        presenter->device = std::move(output_device_);
+        presenter->chain = std::move(swapChain_);
+        presenter->composition = std::move(compositionDevice_);
+        presenter->target = std::move(compositionTarget_);
+        presenter->visual = std::move(compositionVisual_);
+        std::thread worker([presenter] { presenter->Run(); });
+        worker.detach();
+        presenter_ = std::move(presenter);
+        TraceGraphics("graphics_async_present_ready");
+        return true;
+    } catch (const std::exception&) {
+        return CheckGraphics(E_FAIL, L"Start GPU presentation worker");
+    }
+}
+
+bool Compositor::ResizeSharedTarget(int width, int height) {
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = static_cast<UINT>(width);
+    desc.Height = static_cast<UINT>(height);
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX;
+    ComPtr<ID3D11Texture2D> texture;
+    ComPtr<IDXGIResource> resource;
+    ComPtr<IDXGISurface> surface;
+    frame_key_.reset();
+    frame_key_owned_ = false;
+    shared_frame_handle_ = nullptr;
+    HRESULT hr = d3dDevice_->CreateTexture2D(&desc, nullptr, &texture);
+    if (SUCCEEDED(hr)) hr = texture->QueryInterface(IID_PPV_ARGS(&resource));
+    if (SUCCEEDED(hr)) hr = resource->GetSharedHandle(&shared_frame_handle_);
+    if (SUCCEEDED(hr)) hr = texture->QueryInterface(IID_PPV_ARGS(&frame_key_));
+    if (SUCCEEDED(hr)) hr = texture->QueryInterface(IID_PPV_ARGS(&surface));
+    const auto props = D2D1::BitmapProperties1(
+        D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        D2D1::PixelFormat(desc.Format,
+            transparentComposition_ ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
+        96.0f, 96.0f);
+    if (SUCCEEDED(hr)) hr = dc_->CreateBitmapFromDxgiSurface(surface.get(), &props, &targetBitmap_);
+    if (SUCCEEDED(hr)) {
+        hr = frame_key_->AcquireSync(0, 0);
+        if (hr != S_OK) hr = D2DERR_RECREATE_TARGET;
+    }
+    if (!CheckGraphics(hr, L"Create shared render target")) {
+        NotifyDeviceLost(hr);
+        return false;
+    }
+    frame_key_owned_ = true;
+    dc_->SetTarget(targetBitmap_.get());
+    return true;
+}
+
+bool Compositor::PresentInFlight() const {
+    if (!presenter_) return false;
+    std::lock_guard lock(presenter_->mutex);
+    return presenter_->pending || presenter_->done;
+}
+
+bool Compositor::DispatchPresentResult() {
+    if (!presenter_) return false;
+    HRESULT result;
+    {
+        std::lock_guard lock(presenter_->mutex);
+        if (!presenter_->done) return false;
+        result = presenter_->result;
+        presenter_->done = false;
+    }
+    // Failures before ownership returns must not leave a texture at key 1.
+    const bool redraw = std::exchange(redraw_after_present_, false);
+    if (FAILED(result) && result != DXGI_ERROR_WAS_STILL_DRAWING) {
+        CheckGraphics(result, L"Background presentation");
+        NotifyDeviceLost(result);
+    }
+    auto complete = std::move(present_completion_);
+    present_completion_ = {};
+    if (complete) complete(result);
+    if (redraw && hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    return true;
+}
+
 void Compositor::ResizeSwapChain() {
     ResizeSwapChainTo(width_, height_);
 }
 
 bool Compositor::ResizeSwapChainTo(int width, int height) {
-    if (!swapChain_.get() || width <= 0 || height <= 0) return false;
+    if ((!swapChain_.get() && !presenter_) || width <= 0 || height <= 0) return false;
     full_next_ = true;
     frameCopy_.reset();
     held_.reset();
     targetBitmap_.reset();
     dc_->SetTarget(nullptr);
+    if (presenter_) return ResizeSharedTarget(width, height);
     // D3D11 destroys released views lazily: the ones D2D made on the back
     // buffer can still hold it, and ResizeBuffers then fails with
     // DXGI_ERROR_INVALID_CALL. Flushing first is what Microsoft's
@@ -571,7 +802,7 @@ bool Compositor::ResizeSwapChainTo(int width, int height) {
     // frame would draw into no target (a white window after the monitor it
     // was on went away).
     HRESULT hr = swapChain_->ResizeBuffers(0, static_cast<UINT>(width), static_cast<UINT>(height),
-        DXGI_FORMAT_UNKNOWN, 0);
+        DXGI_FORMAT_UNKNOWN, swap_chain_flags_);
     if (FAILED(hr)) {
         CheckGraphics(hr, L"ResizeBuffers");
         NotifyDeviceLost(hr);
@@ -608,10 +839,11 @@ void Compositor::Resize(int width, int height) {
     width_ = width;
     height_ = height;
     if (width > 0 && height > 0) hibernated_ = false;
-    if (swapChain_.get()) ResizeSwapChain();
+    if (swapChain_.get() || presenter_) ResizeSwapChain();
 }
 
 void Compositor::HibernateHiddenSurface() noexcept {
+    if (PresentInFlight()) return;
     if (lumaText_) lumaText_->TrimCaches();
     frameCopy_.reset();
     held_.reset();
@@ -823,6 +1055,38 @@ Compositor* Compositor::FrameSourceUnder(HWND dialog, const RECT& area) {
     return nullptr;
 }
 
+bool Compositor::TryAcquireFrameSlot() {
+    if (presenter_) {
+        {
+            std::lock_guard lock(presenter_->mutex);
+            if (presenter_->pending || presenter_->done) return false;
+        }
+        if (!frame_key_.get()) return false;
+        if (!frame_key_owned_) {
+            const HRESULT hr = frame_key_->AcquireSync(0, 0);
+            if (hr == WAIT_TIMEOUT) return false;
+            if (hr != S_OK) {
+                NotifyDeviceLost(D2DERR_RECREATE_TARGET);
+                return false;
+            }
+            frame_key_owned_ = true;
+        }
+        return true;
+    }
+    if (!frame_latency_event_ || frame_slot_acquired_) return true;
+    const DWORD result = WaitForSingleObject(frame_latency_event_, 0);
+    if (result == WAIT_TIMEOUT) return false;
+    // A missing or invalid signal must not permanently suppress rendering.
+    if (result != WAIT_OBJECT_0) {
+        CloseHandle(frame_latency_event_);
+        frame_latency_event_ = nullptr;
+        TraceGraphics("graphics_latency_gate_wait_failed");
+        return true;
+    }
+    frame_slot_acquired_ = true;
+    return true;
+}
+
 HRESULT Compositor::Present(const RECT* dirty, UINT flags) {
 #if defined(PULSE_PICKER_INPROCESS_PROOF)
     // Controlled proof only: the caller arms this after its second FileOk callback.
@@ -852,6 +1116,33 @@ HRESULT Compositor::Present(const RECT* dirty, UINT flags) {
                 held_.reset();
         }
     }
+    if (presenter_) {
+        if (!frame_key_owned_) return DXGI_ERROR_WAS_STILL_DRAWING;
+        // Obtain the lifetime reference from our D2D surface before giving up
+        // the keyed mutex. The output device opens the shared resource itself.
+        ComPtr<IDXGISurface> surface;
+        ComPtr<ID3D11Texture2D> texture;
+        HRESULT hr = targetBitmap_->GetSurface(&surface);
+        if (SUCCEEDED(hr)) hr = surface->QueryInterface(IID_PPV_ARGS(&texture));
+        if (SUCCEEDED(hr)) hr = frame_key_->ReleaseSync(1);
+        frame_key_owned_ = false;
+        if (FAILED(hr)) {
+            NotifyDeviceLost(hr);
+            return hr;
+        }
+        {
+            std::lock_guard lock(presenter_->mutex);
+            presenter_->source = shared_frame_handle_;
+            presenter_->source_lifetime = std::move(texture);
+            presenter_->width = static_cast<UINT>(width_);
+            presenter_->height = static_cast<UINT>(height_);
+            presenter_->interval = sync_interval_;
+            presenter_->flags = flags;
+            presenter_->pending = true;
+            presenter_->wake.notify_one();
+        }
+        return E_PENDING;
+    }
     HRESULT hr = E_UNEXPECTED;
     if (swapChain_.get()) {
         if (partial) {
@@ -875,6 +1166,8 @@ HRESULT Compositor::Present(const RECT* dirty, UINT flags) {
         return hr;
     }
     const HRESULT present_status = hr;
+    // A successful submission spends the slot, even if the later DComp commit fails.
+    if (hr == S_OK) frame_slot_acquired_ = false;
     if (compositionDevice_.get()) {
         PULSE_PICKER_TRACE_POINT("composition-commit-before");
         hr = compositionDevice_->Commit();
@@ -907,7 +1200,7 @@ bool Compositor::Recover() {
 
 bool Compositor::SaveSnapshot(const wchar_t* path) {
     EnsureAwake();
-    if (!dc_.get() || !targetBitmap_.get()) return false;
+    if (!dc_.get() || !targetBitmap_.get() || (presenter_ && !frame_key_owned_)) return false;
     // Present rotates flip-model buffers. A pre-Present frame copy identifies
     // the frame actually drawn, rather than the next writable back buffer.
     auto* source_bitmap = FrameCopyEnabled() && frameCopy_.get() ? frameCopy_.get() : targetBitmap_.get();

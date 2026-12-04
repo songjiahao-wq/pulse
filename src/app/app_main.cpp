@@ -389,6 +389,17 @@ static bool UseNonblockingPresent() {
     }();
     return enabled;
 }
+static bool UseAsyncPresent() {
+    wchar_t value[2]{};
+    return GetEnvironmentVariableW(L"PULSE_EXPERIMENT_ASYNC_PRESENT", value, ARRAYSIZE(value)) == 1 &&
+        value[0] == L'1';
+}
+static bool UseFrameLatencyGate() {
+    wchar_t value[2]{};
+    return GetEnvironmentVariableW(L"PULSE_EXPERIMENT_GPU_FRAME_GATE", value, ARRAYSIZE(value)) == 1 &&
+        value[0] == L'1';
+}
+
 constexpr UINT_PTR kTimerTaskPillDeadline = 0x54504C44; // 'TPLD'
 // Frames the pump paints (WM_FRAME_PUMP) are not user activity: counting
 // them kept kTimerUi at the display rate for as long as anything moved.
@@ -584,6 +595,10 @@ void Render(AppState& s) {
         return;
     }
     FrameScope frame_scope;
+    if (s.compositor.PresentInFlight()) {
+        s.compositor.RequestPresentRedraw();
+        return;
+    }
     pulse::app::startup_trace::Mark("frame_begin");
     const auto thread_cpu = [] (uint64_t& value) {
         FILETIME created{}, exited{}, kernel{}, user{};
@@ -633,6 +648,10 @@ void Render(AppState& s) {
         }
     }
 
+    if (!s.compositor.TryAcquireFrameSlot()) {
+        if (s.hwnd) SetTimer(s.hwnd, kTimerPresentRetry, kPresentRetryMs, nullptr);
+        return;
+    }
     ID2D1DeviceContext* dc = s.compositor.Dc();
     const auto frame_setup_end = std::chrono::steady_clock::now();
     const auto draw_start = std::chrono::steady_clock::now();
@@ -662,8 +681,8 @@ void Render(AppState& s) {
     const auto build_vm_start = std::chrono::steady_clock::now();
     ui::WindowViewModel vm = BuildVm(s);
     const auto build_vm_end = std::chrono::steady_clock::now();
-    const auto explorer_frame = CaptureExplorerFrame(s, vm);
-    const auto trace_explorer_frame_failure = [&](HRESULT draw, HRESULT present, bool hidden) {
+    auto explorer_frame = CaptureExplorerFrame(s, vm);
+    const auto trace_explorer_frame_failure = [&s](HRESULT draw, HRESULT present, bool hidden) {
         ForEachPane(s, [&](app::Pane& pane) {
             auto* tab = pane.ActiveTab();
             if (!tab || !tab->explorer_handoff) return;
@@ -748,40 +767,51 @@ void Render(AppState& s) {
     const UINT present_flags = !s.shot.active && UseNonblockingPresent() ? DXGI_PRESENT_DO_NOT_WAIT : 0;
     if (!hidden_capture) presented_hr = s.compositor.Present(partial ? &damage_px : nullptr, present_flags);
     else s.compositor.ForceFullFrame();
-    const bool present_busy = presented_hr == DXGI_ERROR_WAS_STILL_DRAWING;
-    if (present_flags && s.hwnd) {
-        if (present_busy) {
-            // A frame skipped after partial drawing cannot seed the next partial frame.
-            s.compositor.ForceFullFrame();
-            SetTimer(s.hwnd, kTimerPresentRetry, kPresentRetryMs, nullptr);
-        } else {
-            KillTimer(s.hwnd, kTimerPresentRetry);
+    auto complete_present = [&s, explorer_frame = std::move(explorer_frame), end_hr,
+                             hidden_capture, present_flags, present_start,
+                             trace_explorer_frame_failure](HRESULT presented_hr) {
+        const bool present_busy = presented_hr == DXGI_ERROR_WAS_STILL_DRAWING;
+        if (present_flags && s.hwnd) {
+            if (present_busy) {
+                // A frame skipped after partial drawing cannot seed the next partial frame.
+                s.compositor.ForceFullFrame();
+                SetTimer(s.hwnd, kTimerPresentRetry, kPresentRetryMs, nullptr);
+            } else {
+                KillTimer(s.hwnd, kTimerPresentRetry);
+            }
         }
-    }
-    if (!present_busy && !app::ExplorerNavigationLease::FrameSucceeded(end_hr, presented_hr, hidden_capture))
-        trace_explorer_frame_failure(end_hr, presented_hr, hidden_capture);
-    CompleteExplorerFrame(s, explorer_frame, app::ExplorerNavigationLease::FrameSucceeded(end_hr, presented_hr, hidden_capture));
-    if (app::ExplorerNavigationLease::FrameSucceeded(end_hr, presented_hr, hidden_capture))
-        EntryCommandProbePresented(s);
-    if (app::ExplorerNavigationLease::FrameSucceeded(end_hr, presented_hr, hidden_capture))
-        HotEntryProbePresented(s);
-    pulse::app::startup_trace::Mark("frame_present");
+        if (!present_busy && !app::ExplorerNavigationLease::FrameSucceeded(end_hr, presented_hr, hidden_capture))
+            trace_explorer_frame_failure(end_hr, presented_hr, hidden_capture);
+        if (!present_busy || !s.compositor.UsesAsyncPresent())
+            CompleteExplorerFrame(s, explorer_frame, app::ExplorerNavigationLease::FrameSucceeded(end_hr, presented_hr, hidden_capture));
+        if (app::ExplorerNavigationLease::FrameSucceeded(end_hr, presented_hr, hidden_capture))
+            EntryCommandProbePresented(s);
+        if (app::ExplorerNavigationLease::FrameSucceeded(end_hr, presented_hr, hidden_capture))
+            HotEntryProbePresented(s);
+        if (!s.compositor.UsesAsyncPresent() || presented_hr == S_OK)
+            pulse::app::startup_trace::Mark("frame_present");
 #if defined(PULSE_WITH_SELFTEST) || defined(PULSE_WITH_TEST_HOOKS)
-    if (!hidden_capture && !present_busy) app::startup_perf_probe::Presented(s.hwnd);
+        if (!hidden_capture && !present_busy && (!s.compositor.UsesAsyncPresent() || presented_hr == S_OK)) app::startup_perf_probe::Presented(s.hwnd);
 #endif
-    const auto present_end = std::chrono::steady_clock::now();
-    // Test instances report each window's first presented frame to the
-    // debugger output on the QPC clock, so a harness can time Ctrl+N to the
-    // new window's first frame (multi-window M4f).
-    if (s.isolatedTest && !s.first_present_reported && !hidden_capture && !present_busy) {
-        s.first_present_reported = true;
-        LARGE_INTEGER qpc{};
-        QueryPerformanceCounter(&qpc);
-        wchar_t line[96]{};
-        swprintf_s(line, L"PulseFirstPresent hwnd=%p qpc=%lld\n", static_cast<void*>(s.hwnd), qpc.QuadPart);
-        OutputDebugStringW(line);
+        // Test instances report each window's first presented frame to the
+        // debugger output on the QPC clock, so a harness can time Ctrl+N to the
+        // new window's first frame (multi-window M4f).
+        if (s.isolatedTest && !s.first_present_reported && !hidden_capture && !present_busy && (!s.compositor.UsesAsyncPresent() || presented_hr == S_OK)) {
+            s.first_present_reported = true;
+            LARGE_INTEGER qpc{};
+            QueryPerformanceCounter(&qpc);
+            wchar_t line[96]{};
+            swprintf_s(line, L"PulseFirstPresent hwnd=%p qpc=%lld\n", static_cast<void*>(s.hwnd), qpc.QuadPart);
+            OutputDebugStringW(line);
+        }
+        s.timing.present_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - present_start).count();
+    };
+    if (presented_hr == E_PENDING && s.compositor.UsesAsyncPresent()) {
+        s.compositor.OnPresentCompleted(std::move(complete_present));
+    } else {
+        complete_present(presented_hr);
     }
-    s.timing.present_ms = std::chrono::duration<double, std::milli>(present_end - present_start).count();
+    const auto present_end = std::chrono::steady_clock::now();
     const auto post_present_start = std::chrono::steady_clock::now();
 
     if (s.renameIndex >= 0) LayoutRenameOverlay(s);
@@ -1726,6 +1756,10 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, 
         if (wcscmp(startup_fault, L"graphics") == 0) return -1;
 #endif
         pulse::app::startup_trace::Mark("pre_graphics");
+        if (!s->shot.active && !s->menushot) {
+            if (UseAsyncPresent()) s->compositor.EnableAsyncPresent();
+            else if (UseNonblockingPresent() && UseFrameLatencyGate()) s->compositor.EnableFrameLatencyGate();
+        }
         if (!s->compositor.Init(hwnd)) {
             const std::wstring message = L"Failed to initialize D3D/D2D/DWrite\n\n" +
                 s->compositor.InitializationError() + L"\n\nLog: %LOCALAPPDATA%\\Pulse\\pulse_graphics.log";
@@ -2595,7 +2629,10 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, 
     case WM_SIZE: {
         if (s) {
             if (wParam == SIZE_MINIMIZED) s->detailsPreview.Close();
-            s->compositor.Resize(LOWORD(lParam), HIWORD(lParam));
+            // An asynchronous window sizes its render texture on the next
+            // frame and lets the output worker resize its own swap chain.
+            if (!s->compositor.UsesAsyncPresent())
+                s->compositor.Resize(LOWORD(lParam), HIWORD(lParam));
             s->maximized = (wParam == SIZE_MAXIMIZED);
             if (wParam == SIZE_MINIMIZED && !HiddenFrameBaselineForTest()) {
                 s->framePump.Disarm();
@@ -2627,6 +2664,13 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, 
         EndPaint(hwnd, &ps);
         return 0;
     }
+
+    case ui::Compositor::kPresentCompleted:
+        if (s) {
+            if (t_render_depth > 0) SetTimer(hwnd, kTimerPresentRetry, kPresentRetryMs, nullptr);
+            else s->compositor.DispatchPresentResult();
+        }
+        return 0;
 
     case WM_ERASEBKGND:
         return 1;
@@ -2938,7 +2982,9 @@ LRESULT CALLBACK WndProcImpl(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam, 
             return 0;
         }
         if (s && wParam == kTimerPresentRetry) {
+            if (s->compositor.UsesAsyncPresent() && t_render_depth > 0) return 0;
             KillTimer(hwnd, kTimerPresentRetry);
+            s->compositor.DispatchPresentResult();
             if (WindowNeedsFrames(*s)) InvalidateRect(hwnd, nullptr, FALSE);
             return 0;
         }
