@@ -176,7 +176,10 @@ struct Compositor::AsyncPresenter {
             }
             if (hr == S_OK) hr = chain->Present(sync, present_flags);
             back.reset();
-            if (FAILED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING) ReleaseTarget();
+            if (FAILED(hr) && hr != DXGI_ERROR_WAS_STILL_DRAWING) {
+                ReleaseTarget();
+                chain.reset();
+            }
             key.reset();
             frame.reset();
             keep_source.reset();
@@ -234,10 +237,23 @@ bool Compositor::Init(HWND hwnd) {
     GetClientRect(hwnd_, &rc);
     width_ = std::max(1L, rc.right - rc.left);
     height_ = std::max(1L, rc.bottom - rc.top);
-    if (!CreateSwapChain()) return false;
-    if (output_device_.get() && !StartPresenter()) return false;
+    const auto retry_synchronous = [&] {
+        if (!use_async_present_) return false;
+        TraceGraphics("graphics_async_present_fallback");
+        Shutdown();
+        use_async_present_ = false;
+        return Init(hwnd);
+    };
+    if (!CreateSwapChain()) return retry_synchronous();
     TraceGraphics("graphics_swapchain_ready");
-    ResizeSwapChain();
+    if (output_device_.get()) {
+        // Verify sharing before handing the swap chain to its worker, so an
+        // unsupported GPU can cleanly retry with the original renderer.
+        if (!ResizeSharedTarget(width_, height_) || !StartPresenter())
+            return retry_synchronous();
+    } else {
+        ResizeSwapChain();
+    }
     TraceGraphics("graphics_target_ready");
     return targetBitmap_.get() != nullptr;
 }
@@ -696,13 +712,18 @@ bool Compositor::StartPresenter() {
     try {
         auto presenter = std::make_shared<AsyncPresenter>();
         presenter->window = hwnd_;
-        presenter->device = std::move(output_device_);
-        presenter->chain = std::move(swapChain_);
-        presenter->composition = std::move(compositionDevice_);
-        presenter->target = std::move(compositionTarget_);
-        presenter->visual = std::move(compositionVisual_);
+        AssignRef(presenter->device, output_device_.get());
+        AssignRef(presenter->chain, swapChain_.get());
+        AssignRef(presenter->composition, compositionDevice_.get());
+        AssignRef(presenter->target, compositionTarget_.get());
+        AssignRef(presenter->visual, compositionVisual_.get());
         std::thread worker([presenter] { presenter->Run(); });
         worker.detach();
+        swapChain_.reset();
+        output_device_.reset();
+        compositionTarget_.reset();
+        compositionVisual_.reset();
+        compositionDevice_.reset();
         presenter_ = std::move(presenter);
         TraceGraphics("graphics_async_present_ready");
         return true;
@@ -771,6 +792,11 @@ bool Compositor::DispatchPresentResult() {
     const bool redraw = std::exchange(redraw_after_present_, false);
     if (FAILED(result) && result != DXGI_ERROR_WAS_STILL_DRAWING) {
         CheckGraphics(result, L"Background presentation");
+        if (result == DXGI_ERROR_UNSUPPORTED || result == E_NOINTERFACE ||
+            result == E_INVALIDARG || result == E_NOTIMPL) {
+            use_async_present_ = false;
+            TraceGraphics("graphics_async_present_fallback");
+        }
         NotifyDeviceLost(result);
     }
     auto complete = std::move(present_completion_);

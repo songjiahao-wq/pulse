@@ -393,8 +393,8 @@ static bool UseNonblockingPresent() {
 }
 static bool UseAsyncPresent() {
     wchar_t value[2]{};
-    return GetEnvironmentVariableW(L"PULSE_EXPERIMENT_ASYNC_PRESENT", value, ARRAYSIZE(value)) == 1 &&
-        value[0] == L'1';
+    return GetEnvironmentVariableW(L"PULSE_EXPERIMENT_ASYNC_PRESENT", value, ARRAYSIZE(value)) != 1 ||
+        value[0] != L'0';
 }
 static bool UseFrameLatencyGate() {
     wchar_t value[2]{};
