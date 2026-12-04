@@ -9,6 +9,7 @@
 #include <d2d1_3.h>
 #include <dwrite_3.h>
 #include <wincodec.h>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -88,7 +89,18 @@ public:
     // a whole frame. Ignored unless CanPresentPartial().
     // Reports swap-chain/DirectComposition submission status; S_OK alone means
     // both succeeded. Existing callers may deliberately ignore the status.
-    HRESULT Present(const RECT* dirty = nullptr);
+    HRESULT Present(const RECT* dirty = nullptr, UINT flags = 0);
+    void EnableAsyncPresent() { use_async_present_ = true; }
+    bool UsesAsyncPresent() const { return static_cast<bool>(presenter_); }
+    // Called on the UI thread. False leaves the last frame visible while the
+    // output device is busy; no DXGI operations on that device are required.
+    static constexpr UINT kPresentCompleted = WM_APP + 239;
+    bool PresentInFlight() const;
+    void OnPresentCompleted(std::function<void(HRESULT)> completion) { present_completion_ = std::move(completion); }
+    void RequestPresentRedraw() { redraw_after_present_ = true; }
+    bool DispatchPresentResult();
+    void EnableFrameLatencyGate() { use_latency_gate_ = true; }
+    bool TryAcquireFrameSlot();
     // Partial redraw (plans/Pulse_局部重绘方案.md): the swap chain keeps its
     // buffers (FLIP_SEQUENTIAL) and the last frame reached the screen whole,
     // so the next one may redraw part of it. PULSE_PARTIAL_REDRAW=0 turns it off.
@@ -204,6 +216,17 @@ private:
     std::wstring initialization_error_;
     bool InitD3D();
     bool CreateSwapChain();
+    bool StartPresenter();
+    bool ResizeSharedTarget(int width, int height);
+    struct AsyncPresenter;
+    std::shared_ptr<AsyncPresenter> presenter_;
+    bool use_async_present_ = false;
+    std::function<void(HRESULT)> present_completion_;
+    bool redraw_after_present_ = false;
+    ComPtr<ID3D11Device> output_device_;
+    ComPtr<IDXGIKeyedMutex> frame_key_;
+    HANDLE shared_frame_handle_ = nullptr;  // Legacy DXGI handle, owned by the texture.
+    bool frame_key_owned_ = false;
     void CopyFrame(const RECT* dirty);
     void ResizeSwapChain();
     bool ResizeSwapChainTo(int width, int height);
@@ -218,6 +241,10 @@ private:
     ComPtr<ID3D11Device> d3dDevice_;
     ComPtr<IDXGIDevice1> dxgiDevice_;
     ComPtr<IDXGISwapChain1> swapChain_;
+    bool use_latency_gate_ = false;
+    UINT swap_chain_flags_ = 0;
+    HANDLE frame_latency_event_ = nullptr;
+    bool frame_slot_acquired_ = false;
     ComPtr<IDCompositionDevice> compositionDevice_;
     ComPtr<IDCompositionTarget> compositionTarget_;
     ComPtr<IDCompositionVisual> compositionVisual_;
